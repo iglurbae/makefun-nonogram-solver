@@ -902,13 +902,26 @@ function makeSolver(puzzle, workLimit) {
       dbg('plain decimate:', dst, 'unk', countUnknown(g), 'work', ctx.work);
       if (dst === 'solved') return g;
       const beliefs = beliefsOf(g, state, false);
+      // decimation cut off near the end: finish the partial grid exactly
+      if (countUnknown(g) <= 800 && !over()) {
+        const g2 = g.slice();
+        const pst = sliced(0.12, () => probe(g2));
+        dbg(' decimate-finish probe:', pst, 'unk', countUnknown(g2), 'work', ctx.work);
+        if (pst === 'solved') return g2;
+        if (pst === 'stuck' && !over()) {
+          const r = sliced(0.2, () => dfs(g2, beliefs));
+          dbg(' decimate-finish dfs:', r.status, 'work', ctx.work);
+          if (r.status === 'solved') return r.grid;
+        }
+      }
       const cand = thresholdGrid(g, beliefs);
       if (noteCandidate(cand)) return cand;
       return null;
     };
-    // medium puzzles: plain decimation often finishes cheaply
-    if (unk0 <= 2500) {
-      const r = plainDecimate(0.45);
+    // plain decimation first at every size: it finishes many hard puzzles that
+    // candidate-based methods cannot, and its slice keeps the rest affordable
+    {
+      const r = plainDecimate(unk0 <= 2500 ? 0.45 : 0.65);
       if (r) return r;
       if (over()) return fallback(grid, bestComplete);
     }
@@ -947,9 +960,9 @@ function makeSolver(puzzle, workLimit) {
         if (fixed2) return fixed2;
       }
     }
-    // big puzzles get a late plain-decimation chance with whatever is left
+    // big puzzles get a second decimation chance with whatever is left
     if (unk0 > 2500 && !over()) {
-      const r = plainDecimate(0.2);
+      const r = plainDecimate(0.25);
       if (r) return r;
     }
     // final polish: exact LNS on the best near-miss seen
@@ -984,7 +997,7 @@ function makeSolver(puzzle, workLimit) {
 }
 
 // ---------- main ----------
-const TOTAL_WORK = 1_250_000_000;
+const TOTAL_WORK = 1_400_000_000;
 const ids = readdirSync(IN_DIR).sort();
 const puzzles = ids.map((id) => ({ id, puzzle: readPuzzle(readFileSync(join(IN_DIR, id, 'puzzle.txt'), 'utf8')) }));
 const order = [...puzzles].sort((a, b) => {
