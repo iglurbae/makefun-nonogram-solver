@@ -1,7 +1,9 @@
 // Nonogram solver: exact line deduction over a per-clue automaton, singleton probing,
 // belief propagation (plain and reinforced) with batch decimation, exact DFS finishing,
-// large-neighbourhood exact repair and min-cost line re-placement. All budgets count
-// work units (line-DP steps), never the clock, so two runs write identical bytes.
+// large-neighbourhood exact repair, min-cost line re-placement, and a profile-DP exact
+// endgame over the bad lines of a near-miss grid. Phases run in reserved work slices so
+// the exact finishers always get budget. All budgets count work units (line-DP steps),
+// never the clock, so two runs write identical bytes.
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
@@ -734,6 +736,102 @@ function makeSolver(puzzle, workLimit) {
     return { status: 'unsat', grid: null };
   }
 
+  // ----- profile DP: exact endgame when only a few lines are bad -----
+  // Free lines (rows when isRow, else columns) are re-solved exactly: sweep the
+  // crossing lines, enumerate each crossing line's valid patterns over the free
+  // cells, and track the free lines' automaton states. All other cells stay fixed.
+  function profileDP(candidate, freeIdx, isRow) {
+    const k = freeIdx.length;
+    if (k === 0) return badLineCount(candidate) === 0 ? candidate : null;
+    if (k > 12) return null;
+    const crossCount = isRow ? W : H;
+    const crossLen = isRow ? H : W;
+    const freeAutos = freeIdx.map((i) => (isRow ? rowAutos[i] : colAutos[i]));
+    const crossClues = isRow ? puzzle.cols : puzzle.rows;
+    const cellAt = (fi, ci) => (isRow ? candidate[freeIdx[fi] * W + ci] : candidate[ci * W + freeIdx[fi]]);
+    const crossCells = new Int8Array(crossLen);
+    const crossPatterns = [];
+    for (let ci = 0; ci < crossCount; ci++) {
+      for (let t = 0; t < crossLen; t++) crossCells[t] = isRow ? candidate[t * W + ci] : candidate[ci * W + t];
+      const pats = [];
+      const total = 1 << k;
+      for (let mask = 0; mask < total; mask++) {
+        for (let i = 0; i < k; i++) crossCells[freeIdx[i]] = (mask >> i) & 1 ? FIL : EMP;
+        if (sameClue(lineClueOf(crossCells, crossLen), crossClues[ci])) pats.push(mask);
+      }
+      ctx.work += total * crossLen;
+      if (pats.length === 0) return null;
+      crossPatterns.push(pats);
+    }
+    const keyOf = (states) => states.join(',');
+    let cur = new Map();
+    cur.set(keyOf(freeAutos.map((a) => a.start)), null);
+    const layers = [cur];
+    for (let ci = 0; ci < crossCount; ci++) {
+      if (over()) return null;
+      const next = new Map();
+      for (const key of cur.keys()) {
+        const states = key.split(',').map(Number);
+        for (const mask of crossPatterns[ci]) {
+          const ns = new Array(k);
+          let ok = true;
+          for (let i = 0; i < k; i++) {
+            const t = ((mask >> i) & 1) ? freeAutos[i].t1[states[i]] : freeAutos[i].t0[states[i]];
+            if (t < 0) { ok = false; break; }
+            ns[i] = t;
+          }
+          if (!ok) continue;
+          const nk = keyOf(ns);
+          if (!next.has(nk)) next.set(nk, { prev: key, mask });
+        }
+        ctx.work += crossPatterns[ci].length * k;
+      }
+      if (next.size === 0 || next.size > 400000) return null;
+      layers.push(next);
+      cur = next;
+    }
+    let endKey = null;
+    for (const key of cur.keys()) {
+      const states = key.split(',').map(Number);
+      if (states.every((s, i) => freeAutos[i].accept[s])) { endKey = key; break; }
+    }
+    if (!endKey) return null;
+    const out = candidate.slice();
+    let key = endKey;
+    for (let ci = crossCount - 1; ci >= 0; ci--) {
+      const rec = layers[ci + 1].get(key);
+      for (let i = 0; i < k; i++) {
+        const v = (rec.mask >> i) & 1 ? FIL : EMP;
+        if (isRow) out[freeIdx[i] * W + ci] = v;
+        else out[ci * W + freeIdx[i]] = v;
+      }
+      key = rec.prev;
+    }
+    return verify(out) ? out : null;
+  }
+
+  // exact endgame on a near-miss grid: profile DP over its bad lines (+ neighbours)
+  function profileFinish(cand) {
+    const badRows = [], badCols = [];
+    for (let y = 0; y < H; y++) if (!sameClue(lineClueOf(cand.subarray(y * W, (y + 1) * W), W), puzzle.rows[y])) badRows.push(y);
+    for (let x = 0; x < W; x++) {
+      for (let y = 0; y < H; y++) lineBuf[y] = cand[y * W + x];
+      if (!sameClue(lineClueOf(lineBuf, H), puzzle.cols[x])) badCols.push(x);
+    }
+    if (badRows.length === 0 && badCols.length === 0) return cand;
+    const expand = (idxs, max) => [...new Set(idxs.flatMap((i) => [i - 1, i, i + 1].filter((v) => v >= 0 && v < max)))].sort((a, b) => a - b);
+    const tries = [];
+    if (badCols.length === 0) { tries.push({ idx: badRows, isRow: true }); tries.push({ idx: expand(badRows, H), isRow: true }); }
+    if (badRows.length === 0) { tries.push({ idx: badCols, isRow: false }); tries.push({ idx: expand(badCols, W), isRow: false }); }
+    for (const t of tries) {
+      if (t.idx.length === 0 || t.idx.length > 12) continue;
+      const r = profileDP(cand, t.idx, t.isRow);
+      if (r) return r;
+      if (over()) return null;
+    }
+    return null;
+  }
+
   // ----- orchestration -----
   function solve() {
     const grid = new Int8Array(N);
@@ -763,67 +861,103 @@ function makeSolver(puzzle, workLimit) {
       for (const row of puzzle.rows) for (const v of row) seed = (seed * 31 + v) | 0;
       return seed;
     })();
-    // plain BP + decimation (first 30% of the budget)
-    {
-      ctx.limit = Math.floor(capTotal * 0.3);
+    // run fn with a work slice of frac*capTotal from now; returns fn's result
+    const sliced = (frac, fn) => {
+      const saved = ctx.limit;
+      ctx.limit = Math.min(capTotal, ctx.work + Math.floor(capTotal * frac));
+      const r = fn();
+      ctx.limit = saved;
+      return r;
+    };
+    // try to fix a near-miss candidate: LNS first (exact, targeted), then repair
+    const tryFix = (cand, beliefs, seed) => {
+      const bad = badLineCount(cand);
+      if (bad === 0) return cand;
+      if (bad <= 40) {
+        const r = sliced(0.22, () => lns(cand, beliefs));
+        dbg(' lns:', r.status, 'work', ctx.work);
+        if (r.status === 'solved') return r.grid;
+        if (over()) return null;
+      }
+      const r2 = sliced(0.08, () => repair(cand, beliefs, seed));
+      dbg(' repair:', r2.status, 'bad', r2.bad, 'work', ctx.work);
+      if (r2.status === 'solved') return r2.grid;
+      noteCandidate(r2.grid);
+      if (r2.bad <= 12 && !over()) {
+        const pf = sliced(0.1, () => profileFinish(r2.grid));
+        dbg(' profile:', pf ? 'solved' : 'null', 'work', ctx.work);
+        if (pf) return pf;
+      }
+      if (r2.bad <= 40 && !over()) {
+        const r3 = sliced(0.22, () => lns(r2.grid, beliefs));
+        dbg(' lns2:', r3.status, 'work', ctx.work);
+        if (r3.status === 'solved') return r3.grid;
+      }
+      return null;
+    };
+    const plainDecimate = (frac) => {
       const state = newBpState();
       const g = grid.slice();
-      const dst = decimate(g, state, { damp: 0.2, batchCapFrac: 0.12, biasGate: 0.495, dfsThreshold: 140, refresh: true });
-      ctx.limit = capTotal;
+      const dst = sliced(frac, () => decimate(g, state, { damp: 0.2, batchCapFrac: 0.12, biasGate: 0.495, dfsThreshold: 140, refresh: true }));
       dbg('plain decimate:', dst, 'unk', countUnknown(g), 'work', ctx.work);
       if (dst === 'solved') return g;
       const beliefs = beliefsOf(g, state, false);
-      noteCandidate(thresholdGrid(g, beliefs));
+      const cand = thresholdGrid(g, beliefs);
+      if (noteCandidate(cand)) return cand;
+      return null;
+    };
+    // medium puzzles: plain decimation often finishes cheaply
+    if (unk0 <= 2500) {
+      const r = plainDecimate(0.45);
+      if (r) return r;
       if (over()) return fallback(grid, bestComplete);
     }
-    // reinforced BP attempts: candidate + static decimation + LNS + repair
+    // reinforced BP attempts: candidate, then exact LNS + repair with reserved slices
     const reinfAttempts = [
-      { damp: 0.12, reinf: 0.03, sweeps: 170, sliceEnd: 0.6 },
-      { damp: 0.2, reinf: 0.02, sweeps: 170, sliceEnd: 0.97 },
+      { damp: 0.12, reinf: 0.03, sweeps: 170 },
+      { damp: 0.2, reinf: 0.02, sweeps: 170 },
+      { damp: 0.3, reinf: 0.05, sweeps: 200 },
     ];
-    let prevBeliefs = null, prevCand = null;
+    let lastBeliefs = null;
     for (let ai = 0; ai < reinfAttempts.length; ai++) {
       if (over()) break;
       const att = reinfAttempts[ai];
-      ctx.limit = Math.floor(capTotal * att.sliceEnd);
-      let beliefs, cand;
-      {
-        const state = newBpState();
-        const empty = new Int8Array(N);
-        bpSweeps(empty, state, att.sweeps, att.damp, att.reinf, 0);
-        beliefs = beliefsOf(empty, state, true);
-        cand = thresholdGrid(empty, beliefs);
-        dbg('reinf attempt', ai, 'candidate bad', badLineCount(cand), 'work', ctx.work);
-        if (noteCandidate(cand)) { ctx.limit = capTotal; return cand; }
-        prevBeliefs = beliefs;
-        prevCand = cand;
-        if (!over()) {
-          const g = grid.slice();
-          state.staticBeliefs = beliefs;
-          const dst = decimate(g, state, { damp: att.damp, batchCapFrac: 0.1, biasGate: 0.49, dfsThreshold: 160, refresh: false });
-          dbg(' static decimate:', dst, 'unk', countUnknown(g), 'work', ctx.work);
-          if (dst === 'solved') { ctx.limit = capTotal; return g; }
-          noteCandidate(thresholdGrid(g, beliefs));
-        }
+      const state = newBpState();
+      const empty = new Int8Array(N);
+      sliced(0.18, () => bpSweeps(empty, state, att.sweeps, att.damp, att.reinf, 0));
+      const beliefs = beliefsOf(empty, state, true);
+      const cand = thresholdGrid(empty, beliefs);
+      lastBeliefs = beliefs;
+      dbg('reinf attempt', ai, 'candidate bad', badLineCount(cand), 'work', ctx.work);
+      if (noteCandidate(cand)) return cand;
+      if (over()) break;
+      const fixed = tryFix(cand, beliefs, seedBase + ai * 7919);
+      if (fixed) return fixed;
+      if (over()) break;
+      // static decimation guided by these beliefs, capped slice
+      const g = grid.slice();
+      state.staticBeliefs = beliefs;
+      const dst = sliced(0.15, () => decimate(g, state, { damp: att.damp, batchCapFrac: 0.1, biasGate: 0.49, dfsThreshold: 160, refresh: false }));
+      dbg(' static decimate:', dst, 'unk', countUnknown(g), 'work', ctx.work);
+      if (dst === 'solved') return g;
+      const cand2 = thresholdGrid(g, beliefs);
+      if (noteCandidate(cand2)) return cand2;
+      if (!over() && badLineCount(cand2) <= 40) {
+        const fixed2 = tryFix(cand2, beliefs, seedBase + 31337 + ai * 104729);
+        if (fixed2) return fixed2;
       }
-      if (!over()) {
-        const sliceLimit = ctx.limit;
-        ctx.limit = Math.min(sliceLimit, ctx.work + Math.floor(capTotal * 0.3));
-        const r = lns(cand, beliefs);
-        ctx.limit = sliceLimit;
-        dbg(' lns:', r.status, 'work', ctx.work);
-        if (r.status === 'solved') { ctx.limit = capTotal; return r.grid; }
-      }
-      if (!over()) {
-        const sliceLimit = ctx.limit;
-        ctx.limit = Math.min(sliceLimit, ctx.work + Math.floor(capTotal * 0.12));
-        const r = repair(cand, beliefs, seedBase + ai * 7919);
-        ctx.limit = sliceLimit;
-        dbg(' repair:', r.status, 'bad', r.bad, 'work', ctx.work);
-        if (r.status === 'solved') { ctx.limit = capTotal; return r.grid; }
-        noteCandidate(r.grid);
-      }
-      ctx.limit = capTotal;
+    }
+    // big puzzles get a late plain-decimation chance with whatever is left
+    if (unk0 > 2500 && !over()) {
+      const r = plainDecimate(0.2);
+      if (r) return r;
+    }
+    // final polish: exact LNS on the best near-miss seen
+    if (bestComplete && bestBad <= 24 && !over()) {
+      const bel = lastBeliefs ?? new Float64Array(N).fill(0.5);
+      const r = sliced(0.3, () => lns(bestComplete, bel));
+      dbg(' final lns:', r.status, 'work', ctx.work);
+      if (r.status === 'solved') return r.grid;
     }
     if (over()) return fallback(grid, bestComplete);
     // last resort: probing + DFS on the propagated grid
@@ -850,7 +984,7 @@ function makeSolver(puzzle, workLimit) {
 }
 
 // ---------- main ----------
-const TOTAL_WORK = 1_500_000_000;
+const TOTAL_WORK = 1_250_000_000;
 const ids = readdirSync(IN_DIR).sort();
 const puzzles = ids.map((id) => ({ id, puzzle: readPuzzle(readFileSync(join(IN_DIR, id, 'puzzle.txt'), 'utf8')) }));
 const order = [...puzzles].sort((a, b) => {
@@ -866,7 +1000,7 @@ for (const { id, puzzle } of order) {
   let cap;
   if (isLast) cap = remaining;
   else {
-    cap = Math.floor(remaining * (area / remainingArea) * 1.5);
+    cap = Math.floor(remaining * (area / remainingArea) * 1.15);
     cap = Math.max(cap, 6_000_000);
     cap = Math.min(cap, remaining);
   }
